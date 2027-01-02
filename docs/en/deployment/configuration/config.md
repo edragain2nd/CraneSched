@@ -465,10 +465,14 @@ Nodes:
   `CraneBaseDir/shard-launch-blocked` when writable, and requests node drain
   during registration/heartbeats, retrying failed drain requests. The marker
   and controller-held drain reason persist quarantine across restarts even when
-  the local marker cannot be written. To reconcile, drain the node, wait for
-  affected allocations to finish or clean up, clear the node drain, stop
-  Craned before removing the marker if present, and then start Craned again.
-  Do not manually delete snapshots under
+  the local marker cannot be written. To reconcile, drain the node and wait for
+  affected allocations to finish or clean up. Keep the node drained, stop
+  Craned, remove the marker if present, and start Craned again. Wait until
+  Craned has restarted, re-registered, and completed startup verification
+  without re-creating the marker or requesting quarantine, then clear the node
+  drain and confirm both the final drain and quarantine state are clear. Do not
+  clear the drain before stopping Craned, because that would make the node
+  schedulable before the restart. Do not manually delete snapshots under
   `CraneBaseDir/shared-cgroup-snapshots` while allocations are running.
 
 ### Queue Limits

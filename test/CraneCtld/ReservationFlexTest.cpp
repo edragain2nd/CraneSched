@@ -569,6 +569,15 @@ class SharedPlannerTest : public ::testing::Test {
     g_config.Nodes.emplace("n1", node);
     g_config.NodeOrder.push_back("n1");
     g_config.Partitions["batch"].nodes.emplace("n1");
+    auto ordinary_node = std::make_shared<Config::Node>();
+    ordinary_node->cpu = 8;
+    ordinary_node->memory_bytes = 1ULL << 30;
+    ordinary_node->node_hostname = ordinary_node->node_addr = "n2";
+    ordinary_node->dedicated_resource["gpu"]["a100"].insert("/dev/nvidia5");
+    ordinary_node->dedicated_resource["gpu"]["h100"].insert("/dev/nvidia6");
+    g_config.Nodes.emplace("n2", ordinary_node);
+    g_config.NodeOrder.push_back("n2");
+    g_config.Partitions["batch"].nodes.emplace("n2");
     g_config.PartitionOrder = {"batch"};
     g_meta_container = std::make_unique<CranedMetaContainer>();
     g_meta_container->InitFromConfig(g_config);
@@ -631,7 +640,7 @@ class SharedPlannerTest : public ::testing::Test {
 
   void Running(job_id_t id, const absl::Time& end,
                const ResourceInNodeV3& allocation,
-               const std::string& qos = "low") {
+               const std::string& qos = "low", const std::string& node = "n1") {
     JobInCtld source;
     source.SetJobId(id);
     source.partition_id = "batch";
@@ -639,14 +648,23 @@ class SharedPlannerTest : public ::testing::Test {
     source.SetEndTime(end);
     source.qos = qos;
     ResourceV3 wrapped;
-    wrapped.AddResourceInNode("n1", allocation);
+    wrapped.AddResourceInNode(node, allocation);
     source.SetAllocatedRes(std::move(wrapped));
     running_.push_back(std::make_unique<RnJobInScheduler>(&source));
     running_.back()->qos = qos;
   }
 
+  ResourceInNodeV3 CpuOnlyAllocation(uint32_t cpus) {
+    ResourceInNodeV3 result;
+    result.GetCpuSet().cpu_count = cpu_t{cpus};
+    result.SetMemoryBytes(8ULL << 20);
+    result.SetMemorySwBytes(8ULL << 20);
+    return result;
+  }
+
   PdJobInScheduler& Pending(const std::string& gres_name, GresCount count,
-                            const std::string& qos = "high") {
+                            const std::string& qos = "high",
+                            const std::string& node = "n1") {
     JobInCtld source;
     source.SetJobId(next_id_++);
     source.partition_id = "batch";
@@ -662,7 +680,7 @@ class SharedPlannerTest : public ::testing::Test {
     source.req_node_res_view.SetMemorySwBytes(1ULL << 20);
     source.req_node_res_view.GetGresMap()[gres_name] = std::move(count);
     source.req_total_res_view = source.req_node_res_view;
-    source.included_nodes.insert("n1");
+    source.included_nodes.insert(node);
     pending_.push_back(std::make_unique<PdJobInScheduler>(&source));
     return *pending_.back();
   }
@@ -759,5 +777,38 @@ TEST_F(SharedPlannerTest, PreemptingUnmappedWholeGpuKeepsLegacyShardBlock) {
 
   EXPECT_TRUE(cancelled_.empty());
   EXPECT_NE(replacement.start_time, At(100));
+}
+
+TEST_F(SharedPlannerTest,
+       FutureGenericGpuSelectsUnmappedTypeAvailableAcrossInterval) {
+  g_meta_container->CranedUp("n2", {});
+  Running(1, At(200), WholeGpu("a100", "/dev/nvidia5"), "low", "n2");
+  Running(2, At(150), CpuOnlyAllocation(7), "low", "n2");
+  auto& generic = Pending("gpu", GresCount(1), "high", "n2");
+  Schedule();
+
+  ASSERT_EQ(generic.start_time, At(150));
+  ASSERT_TRUE(generic.planned_effective_res.contains("n2"));
+  const auto& gres = generic.planned_effective_res.at("n2").GetGresMap();
+  ASSERT_TRUE(gres.contains("gpu"));
+  ASSERT_TRUE(gres.at("gpu").specified.contains("h100"));
+  EXPECT_EQ(gres.at("gpu").specified.at("h100"), 1ULL);
+  EXPECT_FALSE(gres.contains("shard"));
+}
+
+TEST_F(SharedPlannerTest,
+       FutureGenericGpuSelectsMappedSlotAvailableAcrossInterval) {
+  Running(1, At(200), WholeGpu("h100", "/dev/nvidia4"));
+  Running(2, At(150), CpuOnlyAllocation(7));
+  auto& generic = Pending("gpu", GresCount(1));
+  Schedule();
+
+  ASSERT_EQ(generic.start_time, At(150));
+  ASSERT_TRUE(generic.planned_effective_res.contains("n1"));
+  const auto& gres = generic.planned_effective_res.at("n1").GetGresMap();
+  EXPECT_FALSE(gres.contains("gpu"));
+  ASSERT_TRUE(gres.contains("shard"));
+  ASSERT_TRUE(gres.at("shard").specified.contains("a100"));
+  EXPECT_EQ(gres.at("shard").specified.at("a100"), 16ULL);
 }
 }  // namespace

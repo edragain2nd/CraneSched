@@ -228,6 +228,9 @@ struct PdJobInScheduler {
   absl::Time start_time;
   absl::Time end_time;
   NodeResourceViewMap planned_res;
+  // Concrete GRES debit selected for a future plan or immediate allocation.
+  // Allocation, preemption simulation, and release reuse this selection.
+  NodeResourceViewMap planned_effective_res;
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
   JobInCtld::NodeAffinityMap node_affinities;
@@ -645,6 +648,129 @@ class SchedulerAlgo {
       else
         view.GetGresMap()["gpu"] = std::move(consumed_gpu);
       return view;
+    }
+
+    // Select concrete GPU debits from the minimum inventory available across
+    // the selected interval. This avoids reserving an occupied GPU type based
+    // on total node inventory and keeps mapped shared GPUs represented by
+    // their full shard debit for the entire interval.
+    std::optional<ResourceView> SelectEffectiveAllocationView(
+        const ResourceView& res, const ResourceView& raw_available) const {
+      auto gpu_it = res.GetGresMap().find("gpu");
+      if (gpu_it == res.GetGresMap().end() || gpu_it->second.IsZero())
+        return res;
+      auto shard_it = res.GetGresMap().find("shard");
+      if (shard_it != res.GetGresMap().end() && !shard_it->second.IsZero())
+        return res;
+
+      const GresCount& gpu_req = gpu_it->second;
+      uint64_t specified_sum = 0;
+      for (const auto& [_, count] : gpu_req.specified) {
+        if (count > std::numeric_limits<uint64_t>::max() - specified_sum)
+          return std::nullopt;
+        specified_sum += count;
+      }
+      if (specified_sum > gpu_req.total) return std::nullopt;
+      uint64_t untyped = gpu_req.total - specified_sum;
+
+      ResourceView result = res;
+      result.GetGresMap().erase("gpu");
+      if (shard_it != res.GetGresMap().end())
+        result.GetGresMap().erase("shard");
+
+      const ResourceView adjusted =
+          AdjustedAvailableResourceView(raw_available);
+      GresCount avail_gpu;
+      if (auto it = adjusted.GetGresMap().find("gpu");
+          it != adjusted.GetGresMap().end())
+        avail_gpu = it->second;
+      GresCount avail_shard;
+      if (auto it = adjusted.GetGresMap().find("shard");
+          it != adjusted.GetGresMap().end())
+        avail_shard = it->second;
+
+      std::map<std::string, std::vector<uint64_t>> free_mapped;
+      for (const auto& [type, totals] : mapped_shard_totals_by_type_) {
+        uint64_t shards = 0;
+        if (auto it = avail_shard.specified.find(type);
+            it != avail_shard.specified.end())
+          shards = it->second;
+        auto& selected = free_mapped[type];
+        for (uint64_t total : totals) {
+          if (total == 0 || shards < total) continue;
+          selected.push_back(total);
+          shards -= total;
+        }
+      }
+
+      std::map<std::string, uint64_t> free_unmapped;
+      for (const auto& [type, count] : unmapped_gpu_slots_by_type_) {
+        uint64_t avail_type = 0;
+        if (auto it = avail_gpu.specified.find(type);
+            it != avail_gpu.specified.end())
+          avail_type = it->second;
+        const uint64_t mapped_free = free_mapped[type].size();
+        free_unmapped[type] = std::min(
+            count, avail_type > mapped_free ? avail_type - mapped_free : 0);
+      }
+
+      GresCount selected_gpu;
+      uint64_t selected_mapped_slots = 0;
+      auto take_unmapped = [&](const std::string& type,
+                               uint64_t wanted) -> uint64_t {
+        auto it = free_unmapped.find(type);
+        if (it == free_unmapped.end() || it->second == 0 || wanted == 0)
+          return 0;
+        const uint64_t take = std::min(wanted, it->second);
+        it->second -= take;
+        selected_gpu.total += take;
+        selected_gpu.specified[type] += take;
+        return take;
+      };
+      auto take_mapped = [&](const std::string& type,
+                             uint64_t wanted) -> uint64_t {
+        auto it = free_mapped.find(type);
+        if (it == free_mapped.end() || wanted == 0) return 0;
+        uint64_t taken = 0;
+        while (taken < wanted && !it->second.empty()) {
+          AddShardCount(&result, type, it->second.front());
+          it->second.erase(it->second.begin());
+          ++selected_mapped_slots;
+          ++taken;
+        }
+        return taken;
+      };
+
+      for (const auto& [type, count] : gpu_req.specified) {
+        if (count == 0) continue;
+        uint64_t remaining = count;
+        remaining -= take_unmapped(type, remaining);
+        remaining -= take_mapped(type, remaining);
+        if (remaining != 0) return std::nullopt;
+      }
+      for (auto& [type, available_count] : free_unmapped) {
+        if (untyped == 0) break;
+        const uint64_t take = std::min(untyped, available_count);
+        if (take == 0) continue;
+        available_count -= take;
+        selected_gpu.total += take;
+        selected_gpu.specified[type] += take;
+        untyped -= take;
+      }
+      for (auto& [type, totals] : free_mapped) {
+        while (untyped != 0 && !totals.empty()) {
+          AddShardCount(&result, type, totals.front());
+          totals.erase(totals.begin());
+          --untyped;
+          ++selected_mapped_slots;
+        }
+        if (untyped == 0) break;
+      }
+      if (untyped != 0) return std::nullopt;
+      if (selected_gpu.total + selected_mapped_slots > avail_gpu.total)
+        return std::nullopt;
+      if (!selected_gpu.IsZero()) result.GetGresMap()["gpu"] = selected_gpu;
+      return result;
     }
 
     ResourceView AdjustedAvailableResourceView(
@@ -1105,10 +1231,15 @@ class SchedulerAlgo {
         const std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>*
             resources_to_release = nullptr) const;
 
+    bool PrepareFutureEffectiveRes_(PdJobInScheduler* job) const;
+
     void UpdateNodeSelectorWithScheduledJob(const absl::Time& now,
                                             PdJobInScheduler* job) {
+      const NodeResourceViewMap& planned = job->planned_effective_res.empty()
+                                               ? job->planned_res
+                                               : job->planned_effective_res;
       m_node_selector_->AllocateResource(
-          job->start_time, job->end_time, job->planned_res,
+          job->start_time, job->end_time, planned,
           job->start_time == now ? &job->allocated_res : nullptr);
       for (const CranedId& craned_id : job->craned_ids) {
         m_node_selector_->GetNodeState(craned_id)
@@ -1146,8 +1277,11 @@ class SchedulerAlgo {
         }
       } else {
         auto* pd = std::get<PdJobInScheduler*>(preempted_job);
+        const NodeResourceViewMap& planned = pd->planned_effective_res.empty()
+                                                 ? pd->planned_res
+                                                 : pd->planned_effective_res;
         m_node_selector_->ReleaseResourceIfPresent(
-            pd->start_time, pd->end_time, pd->planned_res,
+            pd->start_time, pd->end_time, planned,
             pd->start_time == now ? &pd->allocated_res : nullptr);
         for (const CranedId& craned_id : pd->craned_ids) {
           auto* node_state =
@@ -1159,6 +1293,8 @@ class SchedulerAlgo {
     }
 
    private:
+    static std::optional<ResourceView> IntervalMinAvailable_(
+        const NodeState* node, const absl::Time& start, const absl::Time& end);
     std::unique_ptr<INodeSelector> m_node_selector_;
   };
 
@@ -1435,6 +1571,7 @@ class SchedulerAlgo {
 
         job->start_time = current_time;
         job->planned_res.clear();
+        job->planned_effective_res.clear();
         job->craned_id_to_task_num.clear();
         job->craned_ids.clear();
         job->craned_ids.reserve(m_res_map_iters_.size());

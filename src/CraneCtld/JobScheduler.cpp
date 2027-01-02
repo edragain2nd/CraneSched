@@ -8479,12 +8479,59 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
   return false;
 }
 
+std::optional<ResourceView>
+SchedulerAlgo::LocalScheduler::IntervalMinAvailable_(const NodeState* node,
+                                                     const absl::Time& start,
+                                                     const absl::Time& end) {
+  std::optional<ResourceView> result;
+  ResourceView current;
+  bool has_current = false;
+  auto merge = [&](const ResourceView& available) {
+    result =
+        result.has_value() ? ResourceView::Min(*result, available) : available;
+  };
+  for (const auto& [time, available] : node->GetTimeAvailResView()) {
+    if (time <= start) {
+      current = available;
+      has_current = true;
+      continue;
+    }
+    if (time >= end) break;
+    if (has_current)
+      merge(current);
+    else
+      merge(ResourceView{});
+    current = available;
+    has_current = true;
+  }
+  if (!has_current) return std::nullopt;
+  merge(current);
+  return result;
+}
+
+bool SchedulerAlgo::LocalScheduler::PrepareFutureEffectiveRes_(
+    PdJobInScheduler* job) const {
+  job->planned_effective_res.clear();
+  const absl::Time end = job->start_time + job->time_limit;
+  for (const auto& [craned_id, planned] : job->planned_res) {
+    const NodeState* node = m_node_selector_->GetNodeState(craned_id);
+    const auto interval = IntervalMinAvailable_(node, job->start_time, end);
+    if (!interval.has_value()) return false;
+    const NodeState* physical = node->PhysicalNode();
+    auto effective =
+        physical->SelectEffectiveAllocationView(planned, *interval);
+    if (!effective.has_value()) return false;
+    job->planned_effective_res.emplace(craned_id, std::move(*effective));
+  }
+  return true;
+}
+
 bool SchedulerAlgo::LocalScheduler::Backfill_(
     const absl::Time& now, PdJobInScheduler* job,
     const std::vector<NodeState*>& nodes_to_sched) {
   EarliestStartSubsetSelector scheduler(job, nodes_to_sched);
   if (!scheduler.CalcEarliestStartTime(now, job)) return false;
-  if (job->start_time != now) return true;
+  if (job->start_time != now) return PrepareFutureEffectiveRes_(job);
   return MaterializeResource_(job);
 }
 
@@ -8496,9 +8543,11 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     job->allocated_res.SetToZero();
     job->resv_allocated_res.SetToZero();
     job->node_affinities.clear();
+    job->planned_effective_res.clear();
     job->start_time = absl::UnixEpoch();
     return false;
   };
+  job->planned_effective_res.clear();
   if (job->planned_res.empty()) return clear_failed_plan();
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
@@ -8561,6 +8610,8 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
       return clear_failed_plan();
     }
     allocated_res.AddResourceInNode(craned_id, feasible_res);
+    job->planned_effective_res.emplace(
+        craned_id, node_state->EffectiveConcreteAllocationView(feasible_res));
     if (node->part_node_state)
       resv_allocated_res.AddResourceInNode(craned_id, feasible_res);
     const auto& cpu_numa_map = affinity.GetCpuNumaMap();
@@ -8737,7 +8788,10 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
         [&](auto* pj) {
           using JobType = std::remove_pointer_t<decltype(pj)>;
           if constexpr (std::is_same_v<JobType, PdJobInScheduler>) {
-            for (const auto& [cid, res] : pj->planned_res) {
+            const NodeResourceViewMap& planned =
+                pj->planned_effective_res.empty() ? pj->planned_res
+                                                  : pj->planned_effective_res;
+            for (const auto& [cid, res] : planned) {
               auto ni = node_index.find(cid);
               if (ni == node_index.end()) continue;
               absl::Time st = std::max(pj->start_time, seg_start);
@@ -8785,6 +8839,7 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
   }
 
   job->planned_res.clear();
+  job->planned_effective_res.clear();
   job->craned_id_to_task_num.clear();
   job->craned_ids.clear();
   job->craned_ids.reserve(nodes_to_sched.size());
@@ -9087,6 +9142,7 @@ void SchedulerAlgo::NodeSelect(
         job->resv_allocated_res.SetToZero();
         job->node_affinities.clear();
         job->planned_res.clear();
+        job->planned_effective_res.clear();
         job->craned_id_to_task_num.clear();
         job->craned_ids.clear();
         job->preempted_jobs.clear();

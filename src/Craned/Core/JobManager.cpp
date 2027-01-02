@@ -899,7 +899,6 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
   for (job_id_t job_id : job_ids) {
     auto promise = std::make_shared<std::promise<CraneErrCode>>();
     futures.emplace(job_id, promise->get_future());
-    std::vector<std::future<CraneErrCode>> in_progress_futures;
 
     {
       absl::MutexLock lk(&m_free_job_step_mtx_);
@@ -911,17 +910,9 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
         continue;
       }
       ++m_active_invalid_job_cleanups_;
-      for (const auto& key : m_cleanup_in_progress_keys_) {
-        if (key.first != job_id) continue;
-        auto waiter = std::make_shared<std::promise<CraneErrCode>>();
-        in_progress_futures.emplace_back(waiter->get_future());
-        m_step_cleanup_waiters_[key].emplace_back(std::move(waiter));
-      }
     }
 
-    auto cleanup_job = [this, job_id, promise = std::move(promise),
-                        in_progress_futures =
-                            std::move(in_progress_futures)]() mutable {
+    auto cleanup_job = [this, job_id, promise = std::move(promise)]() mutable {
       util::SetCurrentThreadName("InvJobCleanup");
       absl::Cleanup end_inv_cleanup = [this] {
         absl::MutexLock lk(&m_free_job_step_mtx_);
@@ -930,57 +921,90 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
         }
       };
 
-      CraneErrCode in_progress_result = CraneErrCode::SUCCESS;
-      for (auto& future : in_progress_futures) {
-        try {
-          const CraneErrCode result = future.get();
-          if (result != CraneErrCode::SUCCESS &&
-              in_progress_result == CraneErrCode::SUCCESS)
-            in_progress_result = result;
-        } catch (const std::exception& ex) {
-          CRANE_ERROR("[Job #{}] In-flight cleanup future failed: {}", job_id,
-                      ex.what());
-          if (in_progress_result == CraneErrCode::SUCCESS)
-            in_progress_result = CraneErrCode::ERR_SYSTEM_ERR;
-        }
+      std::unordered_set<step_id_t> non_daemon_steps;
+      std::unordered_set<step_id_t> daemon_steps;
+      auto wait_cleanup_futures =
+          [&](std::vector<std::future<CraneErrCode>> futures) {
+            CraneErrCode wait_result = CraneErrCode::SUCCESS;
+            for (auto& future : futures) {
+              try {
+                const CraneErrCode future_result = future.get();
+                if (future_result != CraneErrCode::SUCCESS &&
+                    wait_result == CraneErrCode::SUCCESS)
+                  wait_result = future_result;
+              } catch (const std::exception& ex) {
+                CRANE_ERROR("[Job #{}] In-flight cleanup future failed: {}",
+                            job_id, ex.what());
+                if (wait_result == CraneErrCode::SUCCESS)
+                  wait_result = CraneErrCode::ERR_SYSTEM_ERR;
+              }
+            }
+            return wait_result;
+          };
+      auto gather_cleanup_keys =
+          [&](std::vector<std::future<CraneErrCode>>* wait_futures) {
+            absl::MutexLock lk(&m_free_job_step_mtx_);
+            if (m_is_ending_now_.load(std::memory_order_acquire) ||
+                m_cleanup_waiters_closed_)
+              return false;
+            for (const auto& key : m_cleanup_in_progress_keys_) {
+              if (key.first != job_id) continue;
+              auto waiter = std::make_shared<std::promise<CraneErrCode>>();
+              wait_futures->emplace_back(waiter->get_future());
+              m_step_cleanup_waiters_[key].emplace_back(std::move(waiter));
+            }
+            for (const auto& [step_key, state] : m_completing_step_retry_map_) {
+              if (step_key.first != job_id) continue;
+              if (state.step != nullptr) state.step->silent_cleanup = true;
+              if (step_key.second == kDaemonStepId)
+                daemon_steps.insert(step_key.second);
+              else
+                non_daemon_steps.insert(step_key.second);
+            }
+            return true;
+          };
+
+      std::vector<std::future<CraneErrCode>> cleanup_futures;
+      if (!gather_cleanup_keys(&cleanup_futures)) {
+        promise->set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+        return;
       }
+      CraneErrCode in_progress_result =
+          wait_cleanup_futures(std::move(cleanup_futures));
       if (in_progress_result != CraneErrCode::SUCCESS) {
         promise->set_value(in_progress_result);
         return;
       }
 
-      std::unordered_set<step_id_t> non_daemon_steps;
-      std::unordered_set<step_id_t> daemon_steps;
       {
         auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
-        if (!job_ptr) {
-          CRANE_DEBUG("[Job #{}] Invalid job cleanup skipped; job not found.",
-                      job_id);
-          promise->set_value(CraneErrCode::SUCCESS);
-          return;
-        }
-
-        absl::MutexLock lk(job_ptr->step_map_mtx.get());
-        for (auto& [step_id, step] : job_ptr->step_map) {
-          if (!step) continue;
-          step->silent_cleanup = true;
-          if (step_id == kDaemonStepId)
-            daemon_steps.insert(step_id);
-          else
-            non_daemon_steps.insert(step_id);
+        if (job_ptr) {
+          absl::MutexLock lk(job_ptr->step_map_mtx.get());
+          for (auto& [step_id, step] : job_ptr->step_map) {
+            if (!step) continue;
+            step->silent_cleanup = true;
+            if (step_id == kDaemonStepId)
+              daemon_steps.insert(step_id);
+            else
+              non_daemon_steps.insert(step_id);
+          }
+        } else {
+          CRANE_DEBUG(
+              "[Job #{}] Invalid job cleanup: job record not found while "
+              "collecting steps.",
+              job_id);
         }
       }
 
-      {
-        absl::MutexLock lk(&m_free_job_step_mtx_);
-        for (auto& [step_key, state] : m_completing_step_retry_map_) {
-          if (step_key.first != job_id || state.step == nullptr) continue;
-          state.step->silent_cleanup = true;
-          if (step_key.second == kDaemonStepId)
-            daemon_steps.insert(step_key.second);
-          else
-            non_daemon_steps.insert(step_key.second);
-        }
+      cleanup_futures.clear();
+      if (!gather_cleanup_keys(&cleanup_futures)) {
+        promise->set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+        return;
+      }
+      in_progress_result = wait_cleanup_futures(std::move(cleanup_futures));
+      if (in_progress_result != CraneErrCode::SUCCESS) {
+        promise->set_value(in_progress_result);
+        return;
       }
 
       CraneErrCode result = CraneErrCode::SUCCESS;
@@ -996,6 +1020,32 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
             steps_to_free;
         steps_to_free[job_id] = std::move(daemon_steps);
         result = WaitStepCleanupFutures(FreeSteps(std::move(steps_to_free)));
+      }
+
+      {
+        absl::MutexLock lk(&m_free_job_step_mtx_);
+        bool cleanup_pending = false;
+        for (const auto& key : m_cleanup_in_progress_keys_) {
+          if (key.first == job_id) {
+            cleanup_pending = true;
+            break;
+          }
+        }
+        if (!cleanup_pending) {
+          for (const auto& [key, _] : m_completing_step_retry_map_) {
+            if (key.first == job_id) {
+              cleanup_pending = true;
+              break;
+            }
+          }
+        }
+        if (cleanup_pending && result == CraneErrCode::SUCCESS) {
+          CRANE_ERROR(
+              "[Job #{}] Invalid job cleanup incomplete; tracked step "
+              "cleanup is still pending.",
+              job_id);
+          result = CraneErrCode::ERR_SYSTEM_ERR;
+        }
       }
 
       if (result == CraneErrCode::SUCCESS) {
